@@ -31,6 +31,19 @@ function richText(prop) {
   return prop?.rich_text?.map((r) => r.plain_text).join("") ?? "";
 }
 
+/**
+ * Decode HTML entities in a string
+ */
+
+function decodeEntities(str) {
+  return str
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
 async function exportGraph() {
   console.log("=== Export Glossary Graph ===\n");
 
@@ -63,7 +76,7 @@ async function exportGraph() {
     const props = page.properties;
 
     const id = page.id;
-    const title = props["Term"]?.title?.map((t) => t.plain_text).join("") ?? "";
+    const title = decodeEntities(props["Term"]?.title?.map((t) => t.plain_text).join("") ?? "");
     const excerpt = richText(props["Excerpt"]);
     const ideaLevel = props["Idea Level"]?.select?.name ?? "Concept";
     const categories = props["Categories"]?.multi_select?.map((c) => c.name) ?? [];
