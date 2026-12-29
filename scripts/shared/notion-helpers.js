@@ -45,55 +45,108 @@ function toRichText(text) {
   return chunks.length > 0 ? chunks : [{ type: "text", text: { content: "" } }];
 }
 
-function parseInlineHtml(html) {
-  if (!html) return [{ type: "text", text: { content: "" } }];
-  const segments = [];
-  const tokenRegex = /<(\/?)(?:(strong|b)|(em|i)|(a)\s+href="([^"]*)")>/gi;
-  let lastIndex = 0;
-  let isBold = false;
-  let isItalic = false;
-  let linkUrl = null;
-  let match;
+// Notion API limits
+const MAX_TEXT_LENGTH = 2000; // characters per rich_text item, and per link URL
+const MAX_RICH_TEXT_ITEMS = 100; // rich_text items per block
 
-  while ((match = tokenRegex.exec(html)) !== null) {
-    const before = html.slice(lastIndex, match.index);
-    if (before) {
-      const plain = decodeEntities(before.replace(/<[^>]+>/g, ""));
-      if (plain) {
-        segments.push({
-          type: "text",
-          text: { content: plain, ...(linkUrl ? { link: { url: linkUrl } } : {}) },
-          annotations: { bold: isBold, italic: isItalic },
-        });
-      }
-    }
-    const isClosing = match[1] === "/";
-    if (match[2]) isBold = !isClosing;
-    if (match[3]) isItalic = !isClosing;
-    if (match[4] && !isClosing) {
-        const href = match[5];
-        // Only use as a link if it's an absolute URL — Notion rejects relative URLs
-        linkUrl = href.startsWith("http://") || href.startsWith("https://") ? href : null;
-    }
-    if (match[4] && isClosing) linkUrl = null;
-    lastIndex = tokenRegex.lastIndex;
+/** Matches any HTML tag: [1] = "/" if closing, [2] = tag name, [3] = attributes */
+const TAG_PATTERN = /<(\/?)([a-z][a-z0-9]*)\b((?:"[^"]*"|'[^']*'|[^'">])*)>/gi;
+
+/** Read one attribute from a tag's attribute string, wherever it appears */
+function getAttribute(attributes, name) {
+  const match = attributes.match(
+    new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i")
+  );
+  return match ? decodeEntities(match[1] ?? match[2] ?? match[3]).trim() : null;
+}
+
+/**
+ * Turn a link from the website into a full address Notion will accept.
+ *  - "/glossary-index/aim" becomes "https://www.yuenyuenang.org/glossary-index/aim"
+ *  - "/https://example.com" (a typo found on some site buttons) loses its first slash
+ * Returns null for anything that isn't a web page (mailto:, "#", javascript:...).
+ */
+function resolveLink(href, baseUrl) {
+  if (!href || href === "#") return null;
+  const cleaned = href.replace(/^\/+(?=https?:\/\/)/i, "");
+  try {
+    const url = new URL(cleaned, baseUrl || undefined);
+    const isWebLink = url.protocol === "http:" || url.protocol === "https:";
+    return isWebLink && url.href.length <= MAX_TEXT_LENGTH ? url.href : null;
+  } catch {
+    return null; // not a valid address, or a relative link with no baseUrl
   }
+}
 
-  const tail = html.slice(lastIndex);
-  if (tail) {
-    const plain = decodeEntities(tail.replace(/<[^>]+>/g, ""));
-    if (plain) {
+/**
+ * Convert inline HTML to Notion rich_text, keeping bold, italic and links.
+ * baseUrl is the address of the page the HTML came from; it is needed to
+ * save links to other pages on the same site.
+ */
+function parseInlineHtml(html, baseUrl) {
+  const segments = [];
+  let boldDepth = 0;
+  let italicDepth = 0;
+  let linkUrl = null;
+
+  const addText = (rawText) => {
+    // Drop anything tag-like that TAG_PATTERN skipped, such as HTML comments
+    const content = decodeEntities(rawText.replace(/<!--[\s\S]*?-->|<[^>]+>/g, ""));
+    for (let i = 0; i < content.length; i += MAX_TEXT_LENGTH) {
       segments.push({
         type: "text",
-        text: { content: plain },
-        annotations: { bold: isBold, italic: isItalic },
+        text: {
+          content: content.slice(i, i + MAX_TEXT_LENGTH),
+          ...(linkUrl ? { link: { url: linkUrl } } : {}),
+        },
+        annotations: { bold: boldDepth > 0, italic: italicDepth > 0 },
       });
     }
+  };
+
+  // Text is only split where the formatting changes, so collect it until then
+  let pendingText = "";
+  let lastIndex = 0;
+  const source = html || "";
+
+  for (const match of source.matchAll(TAG_PATTERN)) {
+    pendingText += source.slice(lastIndex, match.index);
+    lastIndex = match.index + match[0].length;
+
+    const isClosing = match[1] === "/";
+    const tag = match[2].toLowerCase();
+    const isBold = tag === "strong" || tag === "b";
+    const isItalic = tag === "em" || tag === "i";
+    if (!isBold && !isItalic && tag !== "a") continue; // other tags are dropped
+
+    addText(pendingText);
+    pendingText = "";
+
+    if (isBold) boldDepth = Math.max(0, boldDepth + (isClosing ? -1 : 1));
+    if (isItalic) italicDepth = Math.max(0, italicDepth + (isClosing ? -1 : 1));
+    if (tag === "a") {
+      linkUrl = isClosing ? null : resolveLink(getAttribute(match[3], "href"), baseUrl);
+    }
   }
+
+  addText(pendingText + source.slice(lastIndex));
   return segments.length > 0 ? segments : [{ type: "text", text: { content: "" } }];
 }
 
-function htmlToNotionBlocks(html) {
+/** Build one block, or several if the text has more items than Notion allows */
+function textBlocks(type, richText) {
+  const blocks = [];
+  for (let i = 0; i < richText.length; i += MAX_RICH_TEXT_ITEMS) {
+    blocks.push({
+      object: "block",
+      type,
+      [type]: { rich_text: richText.slice(i, i + MAX_RICH_TEXT_ITEMS) },
+    });
+  }
+  return blocks;
+}
+
+function htmlToNotionBlocks(html, baseUrl) {
   if (!html) return [];
   const blocks = [];
   const flat = html.replace(/[\r\n\t]+/g, " ");
@@ -105,38 +158,79 @@ function htmlToNotionBlocks(html) {
     const tag = match[1]?.toLowerCase();
 
     if (tag === "h1" || tag === "h2" || tag === "h3") {
-      const text = decodeEntities(raw.replace(/<[^>]+>/g, "").trim());
-      if (!text) continue;
+      const innerHtml = raw.replace(/^<h[1-3][^>]*>/i, "").replace(/<\/h[1-3]>$/i, "").trim();
+      if (!stripHtml(innerHtml)) continue;
       const level = tag === "h1" ? "heading_1" : tag === "h2" ? "heading_2" : "heading_3";
-      blocks.push({
-        object: "block", type: level,
-        [level]: { rich_text: [{ type: "text", text: { content: text.slice(0, 2000) } }] },
-      });
+      // Headings are already bold in Notion, so keep only their links
+      const richText = parseInlineHtml(innerHtml, baseUrl).map(({ type, text }) => ({ type, text }));
+      blocks.push(...textBlocks(level, richText));
     } else if (tag === "p") {
       const innerHtml = raw.replace(/^<p[^>]*>/i, "").replace(/<\/p>$/i, "").trim();
       if (!innerHtml || /^\s*$/.test(stripHtml(innerHtml))) continue;
-      blocks.push({ object: "block", type: "paragraph", paragraph: { rich_text: parseInlineHtml(innerHtml) } });
-    } else if (tag === "ul") {
+      blocks.push(...textBlocks("paragraph", parseInlineHtml(innerHtml, baseUrl)));
+    } else if (tag === "ul" || tag === "ol") {
+      const type = tag === "ul" ? "bulleted_list_item" : "numbered_list_item";
       const liRegex = /<li[^>]*>([\s\S]*?)<\/li>/gi;
       let li;
       while ((li = liRegex.exec(raw)) !== null) {
-        blocks.push({ object: "block", type: "bulleted_list_item", bulleted_list_item: { rich_text: parseInlineHtml(li[1].trim()) } });
-      }
-    } else if (tag === "ol") {
-      const liRegex = /<li[^>]*>([\s\S]*?)<\/li>/gi;
-      let li;
-      while ((li = liRegex.exec(raw)) !== null) {
-        blocks.push({ object: "block", type: "numbered_list_item", numbered_list_item: { rich_text: parseInlineHtml(li[1].trim()) } });
+        blocks.push(...textBlocks(type, parseInlineHtml(li[1].trim(), baseUrl)));
       }
     } else if (tag === "blockquote") {
-      const text = stripHtml(raw.replace(/^<blockquote[^>]*>/i, "").replace(/<\/blockquote>$/i, "").trim());
-      if (!text) continue;
-      blocks.push({ object: "block", type: "quote", quote: { rich_text: toRichText(text) } });
+      // Tags become spaces, except the ones parseInlineHtml uses, so that
+      // paragraphs inside a quote don't run together
+      const innerHtml = raw
+        .replace(/^<blockquote[^>]*>/i, "")
+        .replace(/<\/blockquote>$/i, "")
+        .replace(TAG_PATTERN, (t, _, name) => (/^(strong|b|em|i|a)$/i.test(name) ? t : " "))
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!stripHtml(innerHtml)) continue;
+      blocks.push(...textBlocks("quote", parseInlineHtml(innerHtml, baseUrl)));
     } else if (!tag || raw.toLowerCase().startsWith("<hr")) {
       blocks.push({ object: "block", type: "divider", divider: {} });
     }
   }
   return blocks;
+}
+
+/**
+ * Some links sit outside the text htmlToNotionBlocks copies: buttons, linked
+ * images, small headings. This returns a list of any links missing from
+ * `blocks`, ready to add to the end of the Notion page. Empty if none are missing.
+ */
+function otherLinkBlocks(html, blocks, baseUrl) {
+  const seen = new Set();
+  for (const block of blocks) {
+    for (const item of block[block.type].rich_text || []) {
+      if (item.text.link) seen.add(item.text.link.url);
+    }
+  }
+
+  const items = [];
+  for (const match of (html || "").matchAll(/<a\s((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/a>/gi)) {
+    const url = resolveLink(getAttribute(match[1], "href"), baseUrl);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+
+    const imageTag = match[2].match(/<img\b((?:"[^"]*"|'[^']*'|[^'">])*)>/i);
+    const label =
+      stripHtml(match[2]) ||
+      getAttribute(match[1], "aria-label") ||
+      (imageTag && getAttribute(imageTag[1], "alt")) ||
+      "Link";
+    items.push(
+      ...textBlocks("bulleted_list_item", [
+        { type: "text", text: { content: `${label.slice(0, 200)}: ` } },
+        { type: "text", text: { content: url, link: { url } } },
+      ])
+    );
+  }
+  if (items.length === 0) return [];
+
+  return [
+    ...textBlocks("heading_3", [{ type: "text", text: { content: "Other links on this page" } }]),
+    ...items,
+  ];
 }
 
 function makeReplacePageBody(notion, sleep) {
@@ -168,5 +262,6 @@ module.exports = {
   toRichText,
   parseInlineHtml,
   htmlToNotionBlocks,
+  otherLinkBlocks,
   makeReplacePageBody,
 };

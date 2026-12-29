@@ -33,7 +33,7 @@ const DELAY_MS = 300;
 
 const notion = new Client({ auth: NOTION_BACKUP_KEY });
 
-const { htmlToNotionBlocks, toRichText, makeReplacePageBody } = require("../shared/notion-helpers");
+const { htmlToNotionBlocks, otherLinkBlocks, toRichText, makeReplacePageBody } = require("../shared/notion-helpers");
 
 // ─── Pages to back up ──────────────────────────────────────────────────────
 
@@ -250,11 +250,12 @@ function buildProperties(title, fullUrl) {
  * Structure:
  *   - A heading block labelling the content section
  *   - Paragraph blocks for the text content (chunked to 2000 chars)
+ *   - A list of links that sit outside the text, such as buttons
  *   - A divider
  *   - A heading block labelling the images section
  *   - Bookmark blocks for each image URL
  */
-function buildPageBlocks(contentHtml, imageUrls) {
+function buildPageBlocks(contentHtml, imageUrls, pageUrl) {
   const blocks = [];
 
   // ── Text content as formatted blocks ─────────────────────────────────────
@@ -264,7 +265,7 @@ function buildPageBlocks(contentHtml, imageUrls) {
     heading_2: { rich_text: [{ type: "text", text: { content: "Page Content" } }] },
   });
 
-  const contentBlocks = htmlToNotionBlocks(contentHtml);
+  const contentBlocks = htmlToNotionBlocks(contentHtml, pageUrl);
   if (contentBlocks.length > 0) {
     blocks.push(...contentBlocks);
   } else {
@@ -274,6 +275,9 @@ function buildPageBlocks(contentHtml, imageUrls) {
       paragraph: { rich_text: [{ type: "text", text: { content: "(No text content extracted)" } }] },
     });
   }
+
+  // ── Links outside the text (buttons, linked images) ──────────────────────
+  blocks.push(...otherLinkBlocks(contentHtml, contentBlocks, pageUrl));
 
   // ── Images ────────────────────────────────────────────────────────────────
   /*
@@ -357,7 +361,7 @@ async function backup() {
       .replace(/\b\w/g, (c) => c.toUpperCase()) || "Home";
 
     // Build Notion blocks
-    const blocks = buildPageBlocks(contentHtml, images);
+    const blocks = buildPageBlocks(contentHtml, images, fullUrl);
 
     // Create or update
     const existing = existingBackups.get(path);
