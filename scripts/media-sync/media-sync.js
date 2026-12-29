@@ -32,7 +32,7 @@ const notion = new Client({ auth: NOTION_MEDIA_KEY });
 
 const {
   decodeEntities, stripHtml, toRichText,
-  parseInlineHtml, htmlToNotionBlocks, makeReplacePageBody
+  parseInlineHtml, htmlToNotionBlocks, otherLinkBlocks, makeReplacePageBody
 } = require("../shared/notion-helpers");
 
 // ─── Utilities ─────────────────────────────────────────────────────────────
@@ -105,7 +105,10 @@ async function fetchFullBody(slug) {
 
   const data = await res.json();
   const bodyHtml = data.item?.body || data.item?.excerpt || "";
-  const blocks = htmlToNotionBlocks(bodyHtml);
+  // Full address of this post, so links to other pages on the site can be saved
+  const postUrl = `${data.website?.baseUrl || SQUARESPACE_URL}/${BLOG_SLUG}/${slug}`;
+  const blocks = htmlToNotionBlocks(bodyHtml, postUrl);
+  blocks.push(...otherLinkBlocks(bodyHtml, blocks, postUrl));
 
   return { bodyHtml, blocks };
 }
