@@ -54,8 +54,29 @@ test("links survive in lists, headings and quotes", () => {
   }
 });
 
-test("paragraphs in a quote don't run together", () => {
-  assert.equal(convert("<blockquote><p>one</p><p>two</p></blockquote>").map((p) => p[0]).join(""), "one two");
+/** The text of each block, joined together */
+const lines = (html) => htmlToNotionBlocks(html, PAGE).map((b) => pieces([b]).map(([text]) => text).join(""));
+
+test("line breaks are kept, as in the Genealogy sections", () => {
+  assert.deepEqual(
+    lines('<p>[Concept] Polytunity&nbsp;<br>\u2192 [Paradigm] AIM <br /><em>\u2192 </em>[Application] (<em>Ideas Letter</em>)<br> <em>\u2192 </em>End </p>'),
+    ["[Concept] Polytunity\n\u2192 [Paradigm] AIM\n\u2192 [Application] (Ideas Letter)\n\u2192 End"]
+  );
+});
+
+test("extra line breaks at the start or end are dropped", () => {
+  assert.deepEqual(lines("<p><br>one<br><strong><br></strong></p><p><br></p><p>two</p>"), ["one", "two"]);
+});
+
+test("paragraphs inside a quote or list item start on new lines", () => {
+  assert.deepEqual(lines("<blockquote><p>one</p> <p><em>two</em></p></blockquote>"), ["one\ntwo"]);
+  assert.deepEqual(lines("<ul><li><p>one</p><p>two</p></li><li><p>three</p></li></ul>"), ["one\ntwo", "three"]);
+});
+
+test("a line break doesn't disturb links or formatting", () => {
+  assert.deepEqual(convert('<p><a href="/aim">AIM<br>more</a><br><strong>b</strong></p>'), [
+    ["AIM\nmore", `${SITE}/aim`], ["\n", null], ["b", null],
+  ]);
 });
 
 test("bold and italic still work", () => {
