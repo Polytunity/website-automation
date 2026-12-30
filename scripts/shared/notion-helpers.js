@@ -79,7 +79,30 @@ function resolveLink(href, baseUrl) {
 }
 
 /**
- * Convert inline HTML to Notion rich_text, keeping bold, italic and links.
+ * Tidy the line breaks in a list of rich_text items: no spaces around them, and
+ * none at the very start or end. Items left empty are removed.
+ */
+function tidyLineBreaks(segments) {
+  let previousEnd = "";
+  for (const { text } of segments) {
+    text.content = text.content.replace(/ *\n */g, "\n");
+    if (previousEnd === "\n") text.content = text.content.replace(/^ +/, "");
+    if (text.content) previousEnd = text.content.at(-1);
+  }
+  const trimBreaks = (list, pattern) => {
+    for (const { text } of list) {
+      text.content = text.content.replace(pattern, "");
+      if (text.content) break; // reached real text
+    }
+  };
+  trimBreaks(segments, /^\n+/);
+  trimBreaks([...segments].reverse(), /\n+$/);
+  return segments.filter(({ text }) => text.content);
+}
+
+/**
+ * Convert inline HTML to Notion rich_text, keeping bold, italic, links and line
+ * breaks. If there are several paragraphs, each starts on a new line.
  * baseUrl is the address of the page the HTML came from; it is needed to
  * save links to other pages on the same site.
  */
@@ -115,6 +138,7 @@ function parseInlineHtml(html, baseUrl) {
 
     const isClosing = match[1] === "/";
     const tag = match[2].toLowerCase();
+    if (tag === "br" || (tag === "p" && isClosing)) pendingText += "\n";
     const isBold = tag === "strong" || tag === "b";
     const isItalic = tag === "em" || tag === "i";
     if (!isBold && !isItalic && tag !== "a") continue; // other tags are dropped
@@ -130,7 +154,8 @@ function parseInlineHtml(html, baseUrl) {
   }
 
   addText(pendingText + source.slice(lastIndex));
-  return segments.length > 0 ? segments : [{ type: "text", text: { content: "" } }];
+  const tidied = tidyLineBreaks(segments);
+  return tidied.length > 0 ? tidied : [{ type: "text", text: { content: "" } }];
 }
 
 /** Build one block, or several if the text has more items than Notion allows */
@@ -176,12 +201,9 @@ function htmlToNotionBlocks(html, baseUrl) {
         blocks.push(...textBlocks(type, parseInlineHtml(li[1].trim(), baseUrl)));
       }
     } else if (tag === "blockquote") {
-      // Tags become spaces, except the ones parseInlineHtml uses, so that
-      // paragraphs inside a quote don't run together
       const innerHtml = raw
         .replace(/^<blockquote[^>]*>/i, "")
         .replace(/<\/blockquote>$/i, "")
-        .replace(TAG_PATTERN, (t, _, name) => (/^(strong|b|em|i|a)$/i.test(name) ? t : " "))
         .replace(/\s+/g, " ")
         .trim();
       if (!stripHtml(innerHtml)) continue;
