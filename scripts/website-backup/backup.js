@@ -12,6 +12,8 @@
  *     - Text content written as paragraph blocks in the page body
  *     - Image URLs stored as bookmark blocks
  *     - Last backed up timestamp and source URL as properties
+ *  6. If a page fails to load or has no text, leaves its existing backup alone,
+ *     carries on with the other pages, and marks the run as failed at the end
  *
  * Schedule: runs every two months via GitHub Actions (see backup-website.yml)
  *
@@ -30,6 +32,9 @@ const NOTION_BACKUP_DB_ID = process.env.NOTION_BACKUP_DB_ID;
 const SQUARESPACE_URL = process.env.SQUARESPACE_URL;
 
 const DELAY_MS = 300;
+const MAX_ATTEMPTS = 3; // tries per page before giving up
+const RETRY_DELAY_MS = 5000; // wait before the 2nd try; doubled before the 3rd
+const TIMEOUT_MS = 30000; // give up on a request after 30 seconds
 
 const notion = new Client({ auth: NOTION_BACKUP_KEY });
 
@@ -72,6 +77,31 @@ function sleep(ms) {
 
 const replacePageBody = makeReplacePageBody(notion, sleep);
 
+/**
+ * Fetch a web address and return its text, retrying if the site is slow or
+ * briefly down. Throws an error if it still can't be loaded.
+ */
+async function fetchText(url, headers = {}) {
+  for (let attempt = 1; ; attempt++) {
+    let problem;
+    let canRetry = true;
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
+      if (res.ok) return await res.text();
+      problem = `the website returned error ${res.status}`;
+      canRetry = res.status === 429 || res.status >= 500; // e.g. "not found" won't fix itself
+    } catch (err) {
+      problem = err.name === "TimeoutError" ? "the website took too long to respond" : err.message;
+    }
+
+    if (!canRetry || attempt === MAX_ATTEMPTS) {
+      throw new Error(`Could not load ${url}: ${problem}`);
+    }
+    console.warn(`  ⚠ Attempt ${attempt} failed (${problem}). Trying again...`);
+    await sleep(RETRY_DELAY_MS * attempt);
+  }
+}
+
 /** Decode HTML entities to plain text */
 function decodeEntities(str) {
   if (!str) return "";
@@ -112,9 +142,7 @@ async function fetchSitemap() {
   const url = `${SQUARESPACE_URL}/sitemap.xml`;
   console.log(`Fetching sitemap from ${url}...`);
 
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Sitemap fetch failed: ${res.status}`);
-  const xml = await res.text();
+  const xml = await fetchText(url);
 
   // Map of path → array of image URLs
   const sitemapData = new Map();
@@ -143,6 +171,17 @@ async function fetchSitemap() {
   }
 
   console.log(`Found ${sitemapData.size} pages to back up in sitemap.`);
+  if (sitemapData.size === 0) {
+    throw new Error("None of the pages to back up are in the sitemap. Check SQUARESPACE_URL and the sitemap.");
+  }
+
+  // Usually means a page was deleted, renamed or hidden. Its old backup is kept.
+  const missing = [...PAGES_TO_BACKUP].filter((path) => !sitemapData.has(path));
+  if (missing.length > 0) {
+    console.warn(`⚠ Not in the sitemap, so not backed up: ${missing.join(", ")}`);
+    console.warn("  If these pages are gone for good, remove them from PAGES_TO_BACKUP.");
+  }
+
   return sitemapData;
 }
 
@@ -152,23 +191,15 @@ async function fetchSitemap() {
  * Fetch the full text content of a single Squarespace page via ?format=json.
  * Squarespace returns structured content blocks — we extract all text from them.
  *
- * Returns a plain-text string of all content on the page.
+ * Returns the HTML of the main content area. Throws an error if the page
+ * can't be loaded, so that a failure is never mistaken for an empty page.
  */
 async function fetchPageContent(fullUrl) {
-  const res = await fetch(fullUrl, {
-    headers: {
-      // Fetch as a browser so Squarespace returns full HTML
-      "User-Agent": "Mozilla/5.0 (compatible; backup-bot/1.0)",
-      "Accept": "text/html",
-    },
+  const html = await fetchText(fullUrl, {
+    // Fetch as a browser so Squarespace returns full HTML
+    "User-Agent": "Mozilla/5.0 (compatible; backup-bot/1.0)",
+    "Accept": "text/html",
   });
-
-  if (!res.ok) {
-    console.warn(`  ⚠ Could not fetch content for ${fullUrl}: ${res.status}`);
-    return "";
-  }
-
-  const html = await res.text();
 
   // Extract text from the main content area only — skip nav, footer, scripts
   // Squarespace wraps page content in <main> or <article> or .sqs-layout
@@ -266,15 +297,10 @@ function buildPageBlocks(contentHtml, imageUrls, pageUrl) {
   });
 
   const contentBlocks = htmlToNotionBlocks(contentHtml, pageUrl);
-  if (contentBlocks.length > 0) {
-    blocks.push(...contentBlocks);
-  } else {
-    blocks.push({
-      object: "block",
-      type: "paragraph",
-      paragraph: { rich_text: [{ type: "text", text: { content: "(No text content extracted)" } }] },
-    });
+  if (!contentBlocks.some((block) => block.type !== "divider")) {
+    throw new Error("The page loaded but no text was found on it");
   }
+  blocks.push(...contentBlocks);
 
   // ── Links outside the text (buttons, linked images) ──────────────────────
   blocks.push(...otherLinkBlocks(contentHtml, contentBlocks, pageUrl));
@@ -318,12 +344,13 @@ async function createBackupPage(title, fullUrl, blocks) {
 async function updateBackupPage(notionPageId, title, fullUrl, blocks) {
   console.log(`  ✎ Updating backup: "${title}"`);
 
+  await replacePageBody(notionPageId, blocks);
+
+  // Last, so that "Last Backed Up" only changes once the content is saved
   await notion.pages.update({
     page_id: notionPageId,
     properties: buildProperties(title, fullUrl),
   });
-
-  await replacePageBody(notionPageId, blocks);
 }
 
 // ─── Main backup logic ──────────────────────────────────────────────────────
@@ -345,32 +372,39 @@ async function backup() {
 
   let created = 0;
   let updated = 0;
+  const failed = [];
 
-  // 3. Process each page
+  // 3. Process each page. A problem with one page doesn't stop the others.
   for (const [path, { fullUrl, images }] of sitemapData) {
     console.log(`\nProcessing: ${path}`);
-
-    // Fetch page text content
-    await sleep(DELAY_MS);
-    const contentHtml = await fetchPageContent(fullUrl);
-
-    // Derive a readable title from the path
-    const title = path
-      .replace("/", "")
-      .replace(/-/g, " ")
-      .replace(/\b\w/g, (c) => c.toUpperCase()) || "Home";
-
-    // Build Notion blocks
-    const blocks = buildPageBlocks(contentHtml, images, fullUrl);
-
-    // Create or update
     const existing = existingBackups.get(path);
-    if (!existing) {
-      await createBackupPage(title, fullUrl, blocks);
-      created++;
-    } else {
-      await updateBackupPage(existing.notionPageId, title, fullUrl, blocks);
-      updated++;
+
+    try {
+      // Fetch page text content
+      await sleep(DELAY_MS);
+      const contentHtml = await fetchPageContent(fullUrl);
+
+      // Derive a readable title from the path
+      const title = path
+        .replace("/", "")
+        .replace(/-/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase()) || "Home";
+
+      // Build Notion blocks
+      const blocks = buildPageBlocks(contentHtml, images, fullUrl);
+
+      // Create or update
+      if (!existing) {
+        await createBackupPage(title, fullUrl, blocks);
+        created++;
+      } else {
+        await updateBackupPage(existing.notionPageId, title, fullUrl, blocks);
+        updated++;
+      }
+    } catch (err) {
+      console.error(`  ✗ Not backed up: ${err.message}`);
+      if (existing) console.error("    The copy already in Notion has not been lost.");
+      failed.push(path);
     }
 
     await sleep(DELAY_MS);
@@ -379,7 +413,13 @@ async function backup() {
   console.log("\n=== Backup Complete ===");
   console.log(`  ✚ Created: ${created}`);
   console.log(`  ✎ Updated: ${updated}`);
-  console.log(`  Total:     ${created + updated}`);
+  console.log(`  ✗ Failed:  ${failed.length}`);
+  console.log(`  Total:     ${sitemapData.size}`);
+
+  if (failed.length > 0) {
+    // Turns the GitHub run red so someone notices
+    throw new Error(`${failed.length} page(s) could not be backed up: ${failed.join(", ")}`);
+  }
 }
 
 // Run

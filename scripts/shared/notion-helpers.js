@@ -233,26 +233,47 @@ function otherLinkBlocks(html, blocks, baseUrl) {
   ];
 }
 
+/**
+ * Returns a function that swaps a Notion page's content for new blocks.
+ * The new content is added before the old content is removed, so if Notion
+ * fails partway the page still has a complete copy.
+ */
 function makeReplacePageBody(notion, sleep) {
+  const deleteBlocks = async (ids) => {
+    for (const id of ids) {
+      await notion.blocks.delete({ block_id: id });
+      await sleep(50);
+    }
+  };
+
   return async function replacePageBody(pageId, blocks) {
-    let existingBlocks = [];
+    const oldIds = [];
     let cursor = undefined;
     do {
       const res = await notion.blocks.children.list({ block_id: pageId, start_cursor: cursor });
-      existingBlocks = existingBlocks.concat(res.results);
+      oldIds.push(...res.results.map((block) => block.id));
       cursor = res.has_more ? res.next_cursor : undefined;
     } while (cursor);
 
-    for (const block of existingBlocks) {
-      await notion.blocks.delete({ block_id: block.id });
-      await sleep(50);
+    // 1. Add the new content below the old
+    const newIds = [];
+    const BATCH_SIZE = 100;
+    try {
+      for (let i = 0; i < blocks.length; i += BATCH_SIZE) {
+        const res = await notion.blocks.children.append({ block_id: pageId, children: blocks.slice(i, i + BATCH_SIZE) });
+        newIds.push(...res.results.map((block) => block.id));
+        await sleep(100);
+      }
+    } catch (err) {
+      // Take out whatever was added, leaving the old content as it was
+      await deleteBlocks(newIds).catch(() => {
+        console.warn("  ⚠ Could not tidy up; this page may have some repeated content until the next successful run.");
+      });
+      throw err;
     }
 
-    const BATCH_SIZE = 100;
-    for (let i = 0; i < blocks.length; i += BATCH_SIZE) {
-      await notion.blocks.children.append({ block_id: pageId, children: blocks.slice(i, i + BATCH_SIZE) });
-      await sleep(100);
-    }
+    // 2. Only now remove the old content
+    await deleteBlocks(oldIds);
   };
 }
 

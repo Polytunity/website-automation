@@ -1,11 +1,11 @@
 /**
- * Tests for link handling. Run from the repo root:
+ * Tests for link handling and safe page updates. Run from the repo root:
  *   node --test scripts/shared/notion-helpers.test.js
  * Nothing here contacts Squarespace or Notion.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { htmlToNotionBlocks, otherLinkBlocks } = require("./notion-helpers");
+const { htmlToNotionBlocks, otherLinkBlocks, makeReplacePageBody } = require("./notion-helpers");
 
 const SITE = "https://www.yuenyuenang.org";
 const PAGE = `${SITE}/glossary-index/polytunity`;
@@ -85,4 +85,41 @@ test("buttons and linked images are listed once, without repeating text links", 
     ["Book cover: ", null], ["https://a.com/", "https://a.com/"],
   ]);
   assert.deepEqual(otherLinkBlocks("<p>none</p>", [], PAGE), []);
+});
+
+/** A stand-in for Notion that holds one page's blocks in memory */
+function fakeNotion(oldContent, { failOnAppend } = {}) {
+  let nextId = 0;
+  let appends = 0;
+  const page = oldContent.map((text) => ({ id: `b${nextId++}`, text }));
+  const notion = {
+    blocks: {
+      delete: async ({ block_id }) => page.splice(page.findIndex((b) => b.id === block_id), 1),
+      children: {
+        list: async () => ({ results: [...page], has_more: false }),
+        append: async ({ children }) => {
+          if (++appends === failOnAppend) throw new Error("Notion is down");
+          const results = children.map((text) => ({ id: `b${nextId++}`, text }));
+          page.push(...results);
+          return { results };
+        },
+      },
+    },
+  };
+  return { content: () => page.map((b) => b.text), replace: makeReplacePageBody(notion, async () => {}) };
+}
+const newContent = Array.from({ length: 250 }, (_, i) => `new ${i}`);
+
+test("replacing a page swaps old content for new, in order", async () => {
+  const { content, replace } = fakeNotion(["old 1", "old 2"]);
+  await replace("page", newContent);
+  assert.deepEqual(content(), newContent);
+});
+
+test("if Notion fails partway, the old content is left as it was", async () => {
+  for (const failOnAppend of [1, 2, 3]) {
+    const { content, replace } = fakeNotion(["old 1", "old 2"], { failOnAppend });
+    await assert.rejects(replace("page", newContent), /Notion is down/);
+    assert.deepEqual(content(), ["old 1", "old 2"]);
+  }
 });
