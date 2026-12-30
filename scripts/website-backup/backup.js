@@ -32,13 +32,11 @@ const NOTION_BACKUP_DB_ID = process.env.NOTION_BACKUP_DB_ID;
 const SQUARESPACE_URL = process.env.SQUARESPACE_URL;
 
 const DELAY_MS = 300;
-const MAX_ATTEMPTS = 3; // tries per page before giving up
-const RETRY_DELAY_MS = 5000; // wait before the 2nd try; doubled before the 3rd
-const TIMEOUT_MS = 30000; // give up on a request after 30 seconds
 
 const notion = new Client({ auth: NOTION_BACKUP_KEY });
 
 const { htmlToNotionBlocks, otherLinkBlocks, toRichText, makeReplacePageBody } = require("../shared/notion-helpers");
+const { fetchText } = require("../shared/fetch-text");
 
 // ─── Pages to back up ──────────────────────────────────────────────────────
 
@@ -75,31 +73,6 @@ function sleep(ms) {
 }
 
 const replacePageBody = makeReplacePageBody(notion, sleep);
-
-/**
- * Fetch a web address and return its text, retrying if the site is slow or
- * briefly down. Throws an error if it still can't be loaded.
- */
-async function fetchText(url, headers = {}) {
-  for (let attempt = 1; ; attempt++) {
-    let problem;
-    let canRetry = true;
-    try {
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
-      if (res.ok) return await res.text();
-      problem = `the website returned error ${res.status}`;
-      canRetry = res.status === 429 || res.status >= 500; // e.g. "not found" won't fix itself
-    } catch (err) {
-      problem = err.name === "TimeoutError" ? "the website took too long to respond" : err.message;
-    }
-
-    if (!canRetry || attempt === MAX_ATTEMPTS) {
-      throw new Error(`Could not load ${url}: ${problem}`);
-    }
-    console.warn(`  ⚠ Attempt ${attempt} failed (${problem}). Trying again...`);
-    await sleep(RETRY_DELAY_MS * attempt);
-  }
-}
 
 /** Decode HTML entities to plain text */
 function decodeEntities(str) {
